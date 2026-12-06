@@ -86,7 +86,7 @@ class MainActivity : Activity() {
             val edit = EditText(this).apply {
                 this.hint = hint
                 textSize = 16f
-                singleLine = true
+                setSingleLine(true)
             }
             root.addView(edit)
             return edit
