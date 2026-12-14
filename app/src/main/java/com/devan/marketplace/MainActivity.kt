@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Typeface
 import android.net.Uri
+import android.text.Editable
+import android.text.TextWatcher
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -326,6 +328,28 @@ class MainActivity : Activity() {
                     }
                 }
             }
+
+        areaInput.addTextChangedListener(
+            object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?,
+                    start: Int,
+                    count: Int,
+                    after: Int
+                ) {}
+
+                override fun onTextChanged(
+                    s: CharSequence?,
+                    start: Int,
+                    before: Int,
+                    count: Int
+                ) {}
+
+                override fun afterTextChanged(s: Editable?) {
+                    updateLocationStatus()
+                }
+            }
+        )
     }
 
     private fun fetchRegions(
@@ -405,6 +429,7 @@ class MainActivity : Activity() {
     private fun loadRegencies(
         provinceId: String,
         selectedId: String? = null,
+        onError: ((String) -> Unit)? = null,
         onLoaded: (() -> Unit)? = null
     ) {
         regencies = emptyList()
@@ -433,17 +458,29 @@ class MainActivity : Activity() {
                     "Pilih kota/kabupaten"
                 )
 
-                if (selectedId != null) {
+                if (selectedId == null) {
+                    updateLocationStatus()
+                    onLoaded?.invoke()
+                } else {
                     val index = regencies.indexOfFirst { it.id == selectedId }
-                    if (index >= 0) regencySpinner.setSelection(index + 1)
-                }
 
-                updateLocationStatus()
-                onLoaded?.invoke()
+                    if (index < 0) {
+                        locationStatus.text =
+                            "Lokasi favorit tidak ditemukan pada data kota/kabupaten."
+                        onError?.invoke(
+                            "Kota/kabupaten favorit tidak ditemukan"
+                        )
+                    } else {
+                        regencySpinner.setSelection(index + 1)
+                        updateLocationStatus()
+                        onLoaded?.invoke()
+                    }
+                }
             },
             { error ->
                 locationStatus.text =
                     "Gagal memuat kota/kabupaten: $error"
+                onError?.invoke(error)
             }
         )
     }
@@ -451,6 +488,7 @@ class MainActivity : Activity() {
     private fun loadDistricts(
         regencyId: String,
         selectedId: String? = null,
+        onError: ((String) -> Unit)? = null,
         onLoaded: (() -> Unit)? = null
     ) {
         districts = emptyList()
@@ -471,16 +509,28 @@ class MainActivity : Activity() {
                     "Pilih kecamatan (opsional)"
                 )
 
-                if (selectedId != null) {
+                if (selectedId == null) {
+                    updateLocationStatus()
+                    onLoaded?.invoke()
+                } else {
                     val index = districts.indexOfFirst { it.id == selectedId }
-                    if (index >= 0) districtSpinner.setSelection(index + 1)
-                }
 
-                updateLocationStatus()
-                onLoaded?.invoke()
+                    if (index < 0) {
+                        locationStatus.text =
+                            "Lokasi favorit tidak ditemukan pada data kecamatan."
+                        onError?.invoke(
+                            "Kecamatan favorit tidak ditemukan"
+                        )
+                    } else {
+                        districtSpinner.setSelection(index + 1)
+                        updateLocationStatus()
+                        onLoaded?.invoke()
+                    }
+                }
             },
             { error ->
                 locationStatus.text = "Gagal memuat kecamatan: $error"
+                onError?.invoke(error)
             }
         )
     }
@@ -686,17 +736,35 @@ class MainActivity : Activity() {
 
         applyingFavorite = true
         provinceSpinner.setSelection(provinceIndex + 1)
-        areaInput.setText(favorite.area)
 
         loadRegencies(
             favorite.provinceId,
-            favorite.regencyId
+            favorite.regencyId,
+            onError = { error ->
+                applyingFavorite = false
+                updateLocationStatus()
+                Toast.makeText(
+                    this,
+                    "Gagal menerapkan lokasi favorit: $error",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         ) {
             loadDistricts(
                 favorite.regencyId,
-                favorite.districtId
+                favorite.districtId.takeIf { it.isNotBlank() },
+                onError = { error ->
+                    applyingFavorite = false
+                    updateLocationStatus()
+                    Toast.makeText(
+                        this,
+                        "Gagal menerapkan lokasi favorit: $error",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             ) {
                 applyingFavorite = false
+                areaInput.setText(favorite.area)
                 updateLocationStatus()
                 Toast.makeText(
                     this,
