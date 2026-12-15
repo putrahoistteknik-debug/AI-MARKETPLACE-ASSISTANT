@@ -3,6 +3,7 @@ package com.devan.marketplace
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -62,6 +63,23 @@ class GeminiContentEngineTest {
         val result = engine.parseResponse(wrap(contentJson()))
 
         assertTrue(result.hashtags.all { it.startsWith("#") })
+    }
+
+    @Test
+    fun missingHeadlinesFallBackToNeutralText() {
+        val json = JSONObject()
+            .put("title", "Ayam Geprek Spesial Bandung")
+            .put("description", "Ayam geprek dengan sambal bawang segar.")
+            .put("keywords", JSONArray().put("ayam geprek"))
+            .put("hashtags", JSONArray().put("#AyamGeprek"))
+            .toString()
+
+        val result = engine.parseResponse(wrap(json))
+        val joined = result.promoHeadlines.joinToString(" ").lowercase()
+
+        assertEquals(4, result.promoHeadlines.size)
+        assertFalse(joined.contains("promo"))
+        assertTrue(result.promoHeadlines.all { it == "INFORMASI PRODUK" })
     }
 
     @Test

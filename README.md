@@ -8,13 +8,20 @@ data produk dan target lokasi.
 
 - Form produk: nama, harga, dan 11 kategori
 - Target lokasi bertingkat: provinsi → kota/kabupaten → kecamatan (opsional)
-  memakai API [emsifa/api-wilayah-indonesia](https://www.emsifa.com/api-wilayah-indonesia/)
+  memakai API [emsifa/api-wilayah-indonesia](https://www.emsifa.com/api-wilayah-indonesia/),
+  dengan pilihan nasional eksplisit dan validasi lokasi sebelum generate
 - Lokasi favorit: simpan, terapkan ulang, dan hapus (tersimpan di SharedPreferences)
 - Pemilihan foto produk dengan pratinjau
+- Validasi harga ketat: `Rp15.000`, `27.000`, `1,5 juta`; input ambigu ditolak
+  dengan pesan yang jelas dan nominal tidak diubah diam-diam
 - Generate konten via **Gemini API** (tier gratis Google AI Studio): judul SEO,
   deskripsi, kata kunci, hashtag. Otomatis kembali ke engine lokal bila API key
-  belum diisi atau permintaan gagal
+  belum diisi, permintaan gagal, atau jawaban Gemini memuat klaim tanpa data
+- Engine lokal hanya memakai data yang diisi pengguna; tidak mengarang klaim
+  garansi, keamanan, kesehatan, legalitas, kualitas, hasil, promo, atau stok
 - Generate 4 kartu gambar promo (gradien + foto produk) siap dipakai untuk unggahan
+- Simpan 4 gambar ke Galeri, bagikan lewat Android Sharesheet, dan salin judul,
+  deskripsi, kata kunci, serta hashtag
 - Pilihan lokasi dan data form tetap tersimpan saat layar diputar
 
 ## Arsitektur
@@ -23,8 +30,14 @@ data produk dan target lokasi.
 |---|---|
 | `MainActivity.kt` | Semua UI (programatik) dan alur data |
 | `ContentGenerator.kt` | Content engine lokal, murni Kotlin tanpa dependensi Android |
-| `GeminiContentEngine.kt` | Klien REST Gemini (`generateContent`) dengan `responseSchema` JSON |
+| `ClaimGuard.kt` | Menolak klaim Gemini yang tidak ada pada data produk |
+| `ContentPipeline.kt` | Memilih Gemini atau engine lokal dan meredaksi rahasia dari error |
+| `PriceParser.kt` | Parser/validator harga rupiah yang ketat |
+| `LocationSupport.kt` | Validasi lokasi, request id, dan codec lokasi favorit |
 | `PromoImageFactory.kt` | Menggambar kartu promo ke `Bitmap` dengan Canvas |
+| `PromoExporter.kt` | Simpan ke Galeri, Sharesheet, dan clipboard |
+| `PromoFileProvider.kt` | Content provider baca-saja untuk berbagi gambar |
+| `SecureKeyStore.kt` | Enkripsi API key dengan Android Keystore |
 
 Alur generate: bila API key tersimpan, `GeminiContentEngine` dipanggil. Jika gagal
 (key salah, kuota habis, jaringan putus), aplikasi memakai `ContentGenerator`
@@ -39,9 +52,13 @@ dan memberi tahu penyebabnya di bagian hasil.
 
 Model yang dicoba berurutan: `gemini-2.5-flash`, lalu `gemini-2.0-flash`.
 
-Catatan keamanan: API key disimpan di SharedPreferences biasa (bukan terenkripsi)
-karena aplikasi ini belum memakai AndroidX Security. Untuk distribusi publik,
-pindahkan key ke backend agar tidak bisa diambil dari APK.
+Catatan keamanan: API key disimpan terenkripsi dengan kunci AES-GCM di Android
+Keystore. Hanya ciphertext dan IV yang masuk SharedPreferences; nilai lama yang
+masih plain text dimigrasikan otomatis lalu dihapus. Jika Keystore tidak tersedia,
+nilai plain text lama tetap dihapus dan pengguna perlu memasukkan key kembali.
+Aplikasi tidak menampilkan key lengkap, tidak menulisnya ke log, dan meredaksi key
+dari pesan error. Untuk distribusi publik yang lebih ketat, pindahkan pemanggilan
+Gemini ke backend agar key tidak berada di perangkat pengguna sama sekali.
 
 ## Build
 
@@ -67,7 +84,10 @@ pada setiap push ke `main`, dan mengunggah artifact bernama
 
 ## Batasan saat ini
 
-- Kualitas konten bergantung pada kuota dan model Gemini yang tersedia untuk key Anda.
+- Kualitas konten Gemini bergantung pada kuota dan model yang tersedia untuk key Anda.
 - Gambar promo digambar lokal (bukan AI image generator).
-- Hasil generate belum bisa dibagikan langsung ke aplikasi lain.
-- API key disimpan tanpa enkripsi di perangkat.
+- CI hanya menjalankan unit test dan build APK. Penyimpanan ke Galeri, Sharesheet,
+  izin Android 6-9, dan tampilan UI tetap perlu diuji manual di perangkat/emulator.
+- API key tetap berada di perangkat (terenkripsi). Perangkat yang sudah di-root
+  atau dikuasai penyerang masih berpotensi menyalahgunakan key; backend proxy
+  tetap disarankan untuk distribusi publik.

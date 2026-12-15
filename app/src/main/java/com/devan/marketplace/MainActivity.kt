@@ -1,11 +1,14 @@
 package com.devan.marketplace
 
+import android.Manifest
 import android.app.Activity
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
@@ -15,7 +18,6 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.widget.*
 import org.json.JSONArray
-import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -23,16 +25,6 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
 
     data class Region(val id: String, val name: String)
-
-    data class Favorite(
-        val provinceId: String,
-        val province: String,
-        val regencyId: String,
-        val regency: String,
-        val districtId: String,
-        val district: String,
-        val area: String
-    )
 
     private lateinit var productName: EditText
     private lateinit var productPrice: EditText
@@ -55,28 +47,35 @@ class MainActivity : Activity() {
     private lateinit var resultKeywords: TextView
     private lateinit var resultHashtags: TextView
     private lateinit var promoRow: LinearLayout
+    private lateinit var secureKeyStore: SecureKeyStore
 
     private var productPhoto: Uri? = null
     private var provinces = listOf<Region>()
     private var regencies = listOf<Region>()
     private var districts = listOf<Region>()
-    private val favorites = mutableListOf<Favorite>()
+    private val favorites = mutableListOf<FavoriteLocation>()
     private val promoImages = mutableListOf<Bitmap>()
-    private var pendingLocation: Favorite? = null
+    private var lastContent: GeneratedContent? = null
+    private var pendingLocation: FavoriteLocation? = null
+    private var pendingNational = false
     private var applyingFavorite = false
-    @Volatile private var favoriteRequestId = 0
-    @Volatile private var provinceRequestId = 0
-    @Volatile private var regencyRequestId = 0
-    @Volatile private var districtRequestId = 0
+    private var provinceLoadFinished = false
+    private var regencyLoadFinished = true
+    private var districtLoadFinished = true
+    private val favoriteRequests = RequestGate()
+    private val provinceRequests = RequestGate()
+    private val regencyRequests = RequestGate()
+    private val districtRequests = RequestGate()
 
     private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     companion object {
         private const val REQUEST_PHOTO = 1001
+        private const val REQUEST_WRITE_STORAGE = 1002
         private const val PREFS_NAME = "ai_marketplace_preferences"
         private const val FAVORITES_KEY = "favorite_locations"
-        private const val GEMINI_KEY = "gemini_api_key"
+        private const val NATIONAL_LABEL = "Seluruh Indonesia (nasional)"
         private const val API_BASE =
             "https://www.emsifa.com/api-wilayah-indonesia/api"
     }
@@ -85,6 +84,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        secureKeyStore = SecureKeyStore(preferences)
         loadFavorites()
 
         val root = LinearLayout(this).apply {
@@ -163,7 +163,7 @@ class MainActivity : Activity() {
             textSize = 14f
         })
         provinceSpinner = addSpinner()
-        setRegionItems(provinceSpinner, emptyList(), "Memuat provinsi...")
+        setProvinceItems("Memuat provinsi...")
 
         root.addView(TextView(this).apply {
             text = "Kota / Kabupaten"
@@ -237,12 +237,12 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 8)
         })
 
-        apiKeyInput = field("API key Gemini (opsional)")
+        apiKeyInput = field("API key Gemini baru (opsional)")
         apiKeyInput.inputType =
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        apiKeyInput.setText(preferences.getString(GEMINI_KEY, ""))
 
         addButton("SIMPAN API KEY") { saveApiKey() }
+        addButton("HAPUS API KEY") { clearApiKey() }
 
         apiStatus = TextView(this).apply {
             textSize = 13f
@@ -311,6 +311,18 @@ class MainActivity : Activity() {
         promoScroll.addView(promoRow)
         root.addView(promoScroll)
 
+        heading("6. SIMPAN & BAGIKAN")
+        addButton("SIMPAN 4 GAMBAR") { savePromoImages() }
+        addButton("BAGIKAN GAMBAR") { sharePromoImages() }
+        addButton("SALIN JUDUL") { copyLastText("Judul") { it.title } }
+        addButton("SALIN DESKRIPSI") { copyLastText("Deskripsi") { it.description } }
+        addButton("SALIN KATA KUNCI") {
+            copyLastText("Kata kunci") { PromoShareText.keywords(it) }
+        }
+        addButton("SALIN HASHTAG") {
+            copyLastText("Hashtag") { PromoShareText.hashtags(it) }
+        }
+
         setupLocationListeners()
         restoreState(savedInstanceState)
         setContentView(scroll)
@@ -333,10 +345,12 @@ class MainActivity : Activity() {
             showPhoto(Uri.parse(photo))
         }
 
+        pendingNational = state.getBoolean("locationNational", false)
+
         val provinceId = state.getString("locationProvinceId")
         val regencyId = state.getString("locationRegencyId")
         if (!provinceId.isNullOrBlank() && !regencyId.isNullOrBlank()) {
-            pendingLocation = Favorite(
+            pendingLocation = FavoriteLocation(
                 provinceId,
                 "",
                 regencyId,
@@ -358,6 +372,7 @@ class MainActivity : Activity() {
         outState.putInt("categoryIndex", category.selectedItemPosition)
         outState.putString("area", areaInput.text.toString())
         productPhoto?.let { outState.putString("photoUri", it.toString()) }
+        outState.putBoolean("locationNational", isNationalSelected())
 
         val favorite = currentFavorite()
         if (favorite != null) {
@@ -406,19 +421,22 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun locationLabel(): String {
-        val province = provinces.getOrNull(provinceSpinner.selectedItemPosition - 1)
-        val regency = regencies.getOrNull(regencySpinner.selectedItemPosition - 1)
-        val district = districts.getOrNull(districtSpinner.selectedItemPosition - 1)
+    private fun currentLocationState(): LocationState {
+        val national = isNationalSelected()
+        val province = if (national) null else selectedProvince()
+        val regency = if (national) null else selectedRegency()
+        val district = if (national) null else selectedDistrict()
 
-        val parts = mutableListOf<String>()
-        val area = areaInput.text.toString().trim()
-        if (area.isNotEmpty()) parts.add(area)
-        if (district != null) parts.add(district.name)
-        if (regency != null) parts.add(regency.name)
-        if (province != null) parts.add(province.name)
-
-        return if (parts.isEmpty()) "Seluruh Indonesia" else parts.joinToString(", ")
+        return LocationState(
+            provinceLoading = !provinceLoadFinished,
+            regencyLoading = !national && !regencyLoadFinished,
+            districtLoading = !national && !districtLoadFinished,
+            national = national,
+            provinceName = province?.name,
+            regencyName = regency?.name,
+            districtName = district?.name,
+            area = areaInput.text.toString().trim()
+        )
     }
 
     private fun generateContent() {
@@ -428,13 +446,45 @@ class MainActivity : Activity() {
             return
         }
 
+        val locationState = currentLocationState()
+        val location = when (val validation = LocationValidator.validate(locationState)) {
+            is LocationValidation.Loading -> {
+                Toast.makeText(this, validation.message, Toast.LENGTH_SHORT).show()
+                locationStatus.text = validation.message
+                return
+            }
+            is LocationValidation.Incomplete -> {
+                Toast.makeText(this, validation.message, Toast.LENGTH_SHORT).show()
+                locationStatus.text = validation.message
+                return
+            }
+            is LocationValidation.Ready -> validation.label
+        }
+
+        val priceRaw = productPrice.text.toString().trim()
+        val normalizedPrice = if (priceRaw.isEmpty()) {
+            ""
+        } else {
+            when (val parsed = PriceParser.parse(priceRaw)) {
+                is PriceParseResult.Valid -> PriceParser.format(parsed.amount)
+                is PriceParseResult.Invalid -> {
+                    productPrice.error = parsed.reason
+                    val message = "Harga tidak valid: ${parsed.reason}"
+                    resultMeta.text = message
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    return
+                }
+            }
+        }
+        productPrice.error = null
+
         val input = ProductInput(
             name = name,
-            price = productPrice.text.toString().trim(),
+            price = normalizedPrice,
             category = category.selectedItem?.toString() ?: "Lainnya",
-            location = locationLabel()
+            location = location
         )
-        val apiKey = preferences.getString(GEMINI_KEY, "").orEmpty().trim()
+        val apiKey = secureKeyStore.getApiKey().trim()
 
         generateButton.isEnabled = false
         resultMeta.text = if (apiKey.isEmpty()) {
@@ -445,70 +495,88 @@ class MainActivity : Activity() {
 
         val photo = productPhoto
         executor.execute {
-            val localContent = ContentGenerator.generate(input)
-            var content = localContent
-            var note = "Konten dibuat dengan engine lokal (tanpa API key)."
-
-            if (apiKey.isNotEmpty()) {
-                content = try {
-                    val generated = GeminiContentEngine(apiKey).generate(input)
-                    note = "Konten dibuat dengan Gemini API."
-                    generated
-                } catch (error: Exception) {
-                    note = "Gemini gagal: ${shortError(error)}. Memakai engine lokal."
-                    localContent
-                }
+            val outcome = ContentPipeline.generate(input, apiKey) {
+                GeminiContentEngine(apiKey).generate(it)
             }
+            val content = outcome.content
 
             val priceLine = ContentGenerator.formatPrice(input.price) ?: ""
             val source = photo?.let { decodeBitmap(it, 640) }
-            val images = PromoImageFactory.createSet(
-                headlines = content.promoHeadlines,
-                productName = input.name,
-                priceLine = priceLine,
-                locationLine = input.location,
-                photo = source
-            )
+            val images = try {
+                PromoImageFactory.createSet(
+                    headlines = content.promoHeadlines,
+                    productName = input.name,
+                    priceLine = priceLine,
+                    locationLine = input.location,
+                    photo = source
+                )
+            } catch (_: Exception) {
+                emptyList()
+            }
 
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 generateButton.isEnabled = true
-                renderContent(content, images, note)
+
+                if (!GenerationGuard.isStillValid(locationState, currentLocationState())) {
+                    val message =
+                        "Lokasi berubah saat konten dibuat. Silakan generate ulang."
+                    resultMeta.text = message
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    return@post
+                }
+
+                renderContent(content, images, outcome.note)
             }
         }
     }
 
-    private fun shortError(error: Exception): String {
-        val message = error.message ?: error.javaClass.simpleName
-        return if (message.length <= 120) message else message.take(117) + "\u2026"
-    }
-
     private fun saveApiKey() {
         val key = apiKeyInput.text.toString().trim()
-        preferences.edit().putString(GEMINI_KEY, key).apply()
+
+        if (key.isEmpty()) {
+            val message = if (secureKeyStore.hasApiKey()) {
+                "API key tidak diubah. Tekan HAPUS API KEY untuk menghapus."
+            } else {
+                "Masukkan API key terlebih dahulu."
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val saved = secureKeyStore.saveApiKey(key)
+        if (saved) {
+            apiKeyInput.setText("")
+        }
         updateApiStatus()
 
         Toast.makeText(
             this,
-            if (key.isEmpty()) "API key dihapus." else "API key disimpan.",
+            if (saved) {
+                "API key disimpan terenkripsi (Android Keystore)."
+            } else {
+                "Gagal menyimpan API key dengan aman. Engine lokal tetap dipakai."
+            },
             Toast.LENGTH_SHORT
         ).show()
+    }
+
+    private fun clearApiKey() {
+        secureKeyStore.saveApiKey("")
+        apiKeyInput.setText("")
+        updateApiStatus()
+        Toast.makeText(this, "API key dihapus.", Toast.LENGTH_SHORT).show()
     }
 
     private fun updateApiStatus() {
         if (!::apiStatus.isInitialized) return
 
-        val key = preferences.getString(GEMINI_KEY, "").orEmpty().trim()
-        apiStatus.text = if (key.isEmpty()) {
-            "Belum ada API key. Engine lokal dipakai sebagai cadangan."
+        apiStatus.text = if (secureKeyStore.hasApiKey()) {
+            "API key tersimpan terenkripsi dengan Android Keystore. " +
+                "Gemini dipakai saat generate."
         } else {
-            "API key tersimpan (${maskedKey(key)}). Gemini dipakai saat generate."
+            "Belum ada API key. Engine lokal dipakai sebagai cadangan."
         }
-    }
-
-    private fun maskedKey(key: String): String {
-        if (key.length <= 8) return "\u2022\u2022\u2022\u2022"
-        return key.take(4) + "\u2022\u2022\u2022\u2022" + key.takeLast(4)
     }
 
     private fun renderContent(
@@ -516,6 +584,7 @@ class MainActivity : Activity() {
         images: List<Bitmap>,
         note: String
     ) {
+        lastContent = content
         resultTitle.text = content.title
         resultMeta.text = note
         resultDescription.text = content.description
@@ -557,7 +626,37 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun setProvinceItems(placeholder: String) {
+        val names = listOf(placeholder, NATIONAL_LABEL) + provinces.map { it.name }
+        provinceSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            names
+        ).also {
+            it.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item
+            )
+        }
+    }
+
     private fun setupLocationListeners() {
+        provinceSpinner.setOnTouchListener { _, _ ->
+            cancelFavoriteForUser()
+            false
+        }
+        regencySpinner.setOnTouchListener { _, _ ->
+            cancelFavoriteForUser()
+            false
+        }
+        districtSpinner.setOnTouchListener { _, _ ->
+            cancelFavoriteForUser()
+            false
+        }
+        favoriteSpinner.setOnTouchListener { _, _ ->
+            cancelFavoriteForUser()
+            false
+        }
+
         provinceSpinner.onItemSelectedListener =
             object : AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -569,12 +668,15 @@ class MainActivity : Activity() {
                     id: Long
                 ) {
                     if (applyingFavorite) return
+                    if (!provinceLoadFinished) return
 
                     if (position == 0) {
-                        ++regencyRequestId
-                        ++districtRequestId
+                        regencyRequests.invalidate()
+                        districtRequests.invalidate()
                         regencies = emptyList()
                         districts = emptyList()
+                        regencyLoadFinished = true
+                        districtLoadFinished = true
                         setRegionItems(
                             regencySpinner,
                             emptyList(),
@@ -589,7 +691,34 @@ class MainActivity : Activity() {
                         return
                     }
 
-                    loadRegencies(provinces[position - 1].id)
+                    if (position == 1) {
+                        regencyRequests.invalidate()
+                        districtRequests.invalidate()
+                        regencies = emptyList()
+                        districts = emptyList()
+                        regencyLoadFinished = true
+                        districtLoadFinished = true
+                        setRegionItems(
+                            regencySpinner,
+                            emptyList(),
+                            "Tidak perlu untuk lokasi nasional"
+                        )
+                        setRegionItems(
+                            districtSpinner,
+                            emptyList(),
+                            "Tidak perlu untuk lokasi nasional"
+                        )
+                        updateLocationStatus()
+                        return
+                    }
+
+                    val province = provinces.getOrNull(position - 2)
+                    if (province == null) {
+                        updateLocationStatus()
+                        return
+                    }
+
+                    loadRegencies(province.id)
                 }
             }
 
@@ -606,8 +735,9 @@ class MainActivity : Activity() {
                     if (applyingFavorite) return
 
                     if (position == 0) {
-                        ++districtRequestId
+                        districtRequests.invalidate()
                         districts = emptyList()
+                        districtLoadFinished = true
                         setRegionItems(
                             districtSpinner,
                             emptyList(),
@@ -617,7 +747,13 @@ class MainActivity : Activity() {
                         return
                     }
 
-                    loadDistricts(regencies[position - 1].id)
+                    val regency = regencies.getOrNull(position - 1)
+                    if (regency == null) {
+                        updateLocationStatus()
+                        return
+                    }
+
+                    loadDistricts(regency.id)
                 }
             }
 
@@ -672,6 +808,35 @@ class MainActivity : Activity() {
                 }
             }
         )
+
+        productPrice.addTextChangedListener(
+            object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?,
+                    start: Int,
+                    count: Int,
+                    after: Int
+                ) {}
+
+                override fun onTextChanged(
+                    s: CharSequence?,
+                    start: Int,
+                    before: Int,
+                    count: Int
+                ) {}
+
+                override fun afterTextChanged(s: Editable?) {
+                    productPrice.error = null
+                }
+            }
+        )
+    }
+
+    private fun cancelFavoriteForUser() {
+        if (applyingFavorite) {
+            favoriteRequests.invalidate()
+            applyingFavorite = false
+        }
     }
 
     private fun fetchRegions(
@@ -731,49 +896,71 @@ class MainActivity : Activity() {
     }
 
     private fun loadProvinces() {
-        val requestId = ++provinceRequestId
+        val requestId = provinceRequests.begin()
+        provinceLoadFinished = false
 
         locationStatus.text = "Sedang memuat data provinsi..."
 
         fetchRegions(
             "provinces.json",
-            { requestId != provinceRequestId },
+            { !provinceRequests.isCurrent(requestId) },
             { result ->
-                if (requestId != provinceRequestId) return@fetchRegions
+                if (!provinceRequests.isCurrent(requestId)) return@fetchRegions
 
+                val keepNational = pendingNational || isNationalSelected()
                 provinces = result
-                setRegionItems(
-                    provinceSpinner,
-                    provinces,
-                    "Pilih provinsi"
-                )
+                provinceLoadFinished = true
+                setProvinceItems("Pilih provinsi")
+
+                if (keepNational) {
+                    provinceSpinner.setSelection(1)
+                }
+                pendingNational = false
+
                 locationStatus.text =
                     "Data ${provinces.size} provinsi berhasil dimuat."
 
                 pendingLocation?.let { favorite ->
                     pendingLocation = null
                     applyFavorite(favorite, silent = true)
+                    return@fetchRegions
                 }
+
+                updateLocationStatus()
             },
             { error ->
-                if (requestId != provinceRequestId) return@fetchRegions
+                if (!provinceRequests.isCurrent(requestId)) return@fetchRegions
 
+                provinces = emptyList()
+                provinceLoadFinished = true
+                setProvinceItems("Gagal memuat provinsi")
                 locationStatus.text =
                     "Gagal memuat provinsi: $error. Periksa internet."
-                setRegionItems(
-                    provinceSpinner,
-                    emptyList(),
-                    "Gagal memuat provinsi"
-                )
+
+                if (pendingNational) {
+                    provinceSpinner.setSelection(1)
+                    pendingNational = false
+                }
+                updateLocationStatus()
             }
         )
     }
 
-    private fun selectedProvinceId(): String? =
-        provinces.getOrNull(provinceSpinner.selectedItemPosition - 1)?.id
+    private fun selectedProvince(): Region? =
+        provinces.getOrNull(provinceSpinner.selectedItemPosition - 2)
 
-    private fun selectedRegencyId(): String? =
-        regencies.getOrNull(regencySpinner.selectedItemPosition - 1)?.id
+    private fun selectedRegency(): Region? =
+        regencies.getOrNull(regencySpinner.selectedItemPosition - 1)
+
+    private fun selectedDistrict(): Region? =
+        districts.getOrNull(districtSpinner.selectedItemPosition - 1)
+
+    private fun isNationalSelected(): Boolean =
+        provinceSpinner.selectedItemPosition == 1
+
+    private fun selectedProvinceId(): String? = selectedProvince()?.id
+
+    private fun selectedRegencyId(): String? = selectedRegency()?.id
 
     private fun loadRegencies(
         provinceId: String,
@@ -781,8 +968,10 @@ class MainActivity : Activity() {
         onError: ((String) -> Unit)? = null,
         onLoaded: (() -> Unit)? = null
     ) {
-        val requestId = ++regencyRequestId
-        ++districtRequestId
+        val requestId = regencyRequests.begin()
+        districtRequests.invalidate()
+        regencyLoadFinished = false
+        districtLoadFinished = true
 
         regencies = emptyList()
         districts = emptyList()
@@ -802,16 +991,20 @@ class MainActivity : Activity() {
 
         fetchRegions(
             "regencies/$provinceId.json",
-            { requestId != regencyRequestId },
+            { !regencyRequests.isCurrent(requestId) },
             { result ->
-                if (requestId != regencyRequestId) return@fetchRegions
+                if (!regencyRequests.isCurrent(requestId)) return@fetchRegions
 
-                if (selectedProvinceId() != provinceId) {
+                if (selectedProvinceId() != provinceId ||
+                    isNationalSelected()
+                ) {
+                    regencyLoadFinished = true
                     onError?.invoke("Pilihan provinsi berubah")
                     return@fetchRegions
                 }
 
                 regencies = result
+                regencyLoadFinished = true
                 setRegionItems(
                     regencySpinner,
                     regencies,
@@ -838,13 +1031,23 @@ class MainActivity : Activity() {
                 }
             },
             { error ->
-                if (requestId != regencyRequestId) return@fetchRegions
+                if (!regencyRequests.isCurrent(requestId)) return@fetchRegions
 
-                if (selectedProvinceId() != provinceId) {
+                if (selectedProvinceId() != provinceId ||
+                    isNationalSelected()
+                ) {
+                    regencyLoadFinished = true
                     onError?.invoke("Pilihan provinsi berubah")
                     return@fetchRegions
                 }
 
+                regencies = emptyList()
+                regencyLoadFinished = true
+                setRegionItems(
+                    regencySpinner,
+                    emptyList(),
+                    "Gagal memuat kota/kabupaten"
+                )
                 locationStatus.text =
                     "Gagal memuat kota/kabupaten: $error"
                 onError?.invoke(error)
@@ -859,7 +1062,8 @@ class MainActivity : Activity() {
         onLoaded: (() -> Unit)? = null
     ) {
         val provinceId = selectedProvinceId()
-        val requestId = ++districtRequestId
+        val requestId = districtRequests.begin()
+        districtLoadFinished = false
 
         districts = emptyList()
         setRegionItems(
@@ -871,18 +1075,21 @@ class MainActivity : Activity() {
 
         fetchRegions(
             "districts/$regencyId.json",
-            { requestId != districtRequestId },
+            { !districtRequests.isCurrent(requestId) },
             { result ->
-                if (requestId != districtRequestId) return@fetchRegions
+                if (!districtRequests.isCurrent(requestId)) return@fetchRegions
 
                 if (selectedProvinceId() != provinceId ||
-                    selectedRegencyId() != regencyId
+                    selectedRegencyId() != regencyId ||
+                    isNationalSelected()
                 ) {
+                    districtLoadFinished = true
                     onError?.invoke("Pilihan lokasi berubah")
                     return@fetchRegions
                 }
 
                 districts = result
+                districtLoadFinished = true
                 setRegionItems(
                     districtSpinner,
                     districts,
@@ -909,15 +1116,24 @@ class MainActivity : Activity() {
                 }
             },
             { error ->
-                if (requestId != districtRequestId) return@fetchRegions
+                if (!districtRequests.isCurrent(requestId)) return@fetchRegions
 
                 if (selectedProvinceId() != provinceId ||
-                    selectedRegencyId() != regencyId
+                    selectedRegencyId() != regencyId ||
+                    isNationalSelected()
                 ) {
+                    districtLoadFinished = true
                     onError?.invoke("Pilihan lokasi berubah")
                     return@fetchRegions
                 }
 
+                districts = emptyList()
+                districtLoadFinished = true
+                setRegionItems(
+                    districtSpinner,
+                    emptyList(),
+                    "Kecamatan gagal dimuat (opsional)"
+                )
                 locationStatus.text = "Gagal memuat kecamatan: $error"
                 onError?.invoke(error)
             }
@@ -928,45 +1144,21 @@ class MainActivity : Activity() {
         if (!::locationStatus.isInitialized) return
         if (isFinishing || isDestroyed) return
 
-        val province = provinces.getOrNull(
-            provinceSpinner.selectedItemPosition - 1
-        )
-        val regency = regencies.getOrNull(
-            regencySpinner.selectedItemPosition - 1
-        )
-        val district = districts.getOrNull(
-            districtSpinner.selectedItemPosition - 1
-        )
-
-        val parts = mutableListOf<String>()
-        if (district != null) parts.add(district.name)
-        if (regency != null) parts.add(regency.name)
-        if (province != null) parts.add(province.name)
-
-        val area = areaInput.text.toString().trim()
-        if (area.isNotEmpty()) parts.add(0, area)
-
-        locationStatus.text = if (parts.isEmpty()) {
-            "Pilih lokasi target iklan."
-        } else {
-            "Lokasi target: ${parts.joinToString(", ")}"
+        locationStatus.text = when (val validation =
+            LocationValidator.validate(currentLocationState())
+        ) {
+            is LocationValidation.Loading -> validation.message
+            is LocationValidation.Incomplete -> validation.message
+            is LocationValidation.Ready -> "Lokasi target: ${validation.label}"
         }
     }
 
-    private fun currentFavorite(): Favorite? {
-        val province = provinces.getOrNull(
-            provinceSpinner.selectedItemPosition - 1
-        ) ?: return null
+    private fun currentFavorite(): FavoriteLocation? {
+        val province = selectedProvince() ?: return null
+        val regency = selectedRegency() ?: return null
+        val district = selectedDistrict()
 
-        val regency = regencies.getOrNull(
-            regencySpinner.selectedItemPosition - 1
-        ) ?: return null
-
-        val district = districts.getOrNull(
-            districtSpinner.selectedItemPosition - 1
-        )
-
-        return Favorite(
+        return FavoriteLocation(
             province.id,
             province.name,
             regency.id,
@@ -989,14 +1181,7 @@ class MainActivity : Activity() {
             return
         }
 
-        val existing = favorites.indexOfFirst {
-            it.provinceId == favorite.provinceId &&
-            it.regencyId == favorite.regencyId &&
-            it.districtId == favorite.districtId &&
-            it.area.equals(favorite.area, ignoreCase = true)
-        }
-
-        if (existing >= 0) {
+        if (FavoriteRules.isDuplicate(favorites, favorite)) {
             Toast.makeText(
                 this,
                 "Lokasi tersebut sudah tersimpan.",
@@ -1043,14 +1228,7 @@ class MainActivity : Activity() {
         if (!::favoriteSpinner.isInitialized) return
 
         val labels = listOf("Pilih lokasi favorit") +
-            favorites.map {
-                listOfNotNull(
-                    it.area.takeIf { value -> value.isNotBlank() },
-                    it.district.takeIf { value -> value.isNotBlank() },
-                    it.regency,
-                    it.province
-                ).joinToString(", ")
-            }
+            favorites.map { it.label() }
 
         favoriteSpinner.adapter = ArrayAdapter(
             this,
@@ -1064,53 +1242,18 @@ class MainActivity : Activity() {
     }
 
     private fun persistFavorites() {
-        val array = JSONArray()
-
-        favorites.forEach { favorite ->
-            val item = JSONObject()
-            item.put("provinceId", favorite.provinceId)
-            item.put("province", favorite.province)
-            item.put("regencyId", favorite.regencyId)
-            item.put("regency", favorite.regency)
-            item.put("districtId", favorite.districtId)
-            item.put("district", favorite.district)
-            item.put("area", favorite.area)
-            array.put(item)
-        }
-
         preferences.edit()
-            .putString(FAVORITES_KEY, array.toString())
+            .putString(FAVORITES_KEY, FavoriteCodec.encode(favorites))
             .apply()
     }
 
     private fun loadFavorites() {
-        favorites.clear()
-
         val saved = preferences.getString(FAVORITES_KEY, "[]") ?: "[]"
-
-        try {
-            val array = JSONArray(saved)
-
-            for (i in 0 until array.length()) {
-                val item = array.getJSONObject(i)
-                favorites.add(
-                    Favorite(
-                        item.optString("provinceId"),
-                        item.optString("province"),
-                        item.optString("regencyId"),
-                        item.optString("regency"),
-                        item.optString("districtId"),
-                        item.optString("district"),
-                        item.optString("area")
-                    )
-                )
-            }
-        } catch (_: Exception) {
-            favorites.clear()
-        }
+        favorites.clear()
+        favorites.addAll(FavoriteCodec.decode(saved))
     }
 
-    private fun applyFavorite(favorite: Favorite, silent: Boolean = false) {
+    private fun applyFavorite(favorite: FavoriteLocation, silent: Boolean = false) {
         val provinceIndex = provinces.indexOfFirst {
             it.id == favorite.provinceId
         }
@@ -1127,15 +1270,15 @@ class MainActivity : Activity() {
             return
         }
 
-        val requestId = ++favoriteRequestId
+        val requestId = favoriteRequests.begin()
         applyingFavorite = true
-        provinceSpinner.setSelection(provinceIndex + 1)
+        provinceSpinner.setSelection(provinceIndex + 2)
 
         loadRegencies(
             favorite.provinceId,
             favorite.regencyId,
             onError = { error ->
-                if (requestId == favoriteRequestId) {
+                if (favoriteRequests.isCurrent(requestId)) {
                     finishFavoriteApplication(
                         "Gagal menerapkan lokasi favorit: $error",
                         silent
@@ -1143,7 +1286,7 @@ class MainActivity : Activity() {
                 }
             }
         ) {
-            if (requestId != favoriteRequestId) {
+            if (!favoriteRequests.isCurrent(requestId)) {
                 return@loadRegencies
             }
 
@@ -1151,15 +1294,25 @@ class MainActivity : Activity() {
                 favorite.regencyId,
                 favorite.districtId.takeIf { it.isNotBlank() },
                 onError = { error ->
-                    if (requestId == favoriteRequestId) {
-                        finishFavoriteApplication(
-                            "Gagal menerapkan lokasi favorit: $error",
-                            silent
-                        )
+                    if (favoriteRequests.isCurrent(requestId)) {
+                        if (selectedProvinceId() == favorite.provinceId &&
+                            selectedRegencyId() == favorite.regencyId
+                        ) {
+                            areaInput.setText(favorite.area)
+                            finishFavoriteApplication(
+                                "Lokasi favorit diterapkan tanpa kecamatan: $error",
+                                silent
+                            )
+                        } else {
+                            finishFavoriteApplication(
+                                "Gagal menerapkan lokasi favorit: $error",
+                                silent
+                            )
+                        }
                     }
                 }
             ) {
-                if (requestId == favoriteRequestId) {
+                if (favoriteRequests.isCurrent(requestId)) {
                     if (selectedProvinceId() == favorite.provinceId &&
                         selectedRegencyId() == favorite.regencyId
                     ) {
@@ -1192,6 +1345,134 @@ class MainActivity : Activity() {
     private fun resetFavoriteSelection() {
         if (::favoriteSpinner.isInitialized) {
             favoriteSpinner.setSelection(0)
+        }
+    }
+
+    private fun savePromoImages() {
+        if (promoImages.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Buat konten dan gambar promosi terlebih dahulu.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT <= 28 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQUEST_WRITE_STORAGE
+            )
+            return
+        }
+
+        performSavePromoImages()
+    }
+
+    private fun performSavePromoImages() {
+        val images = promoImages.toList()
+        if (images.isEmpty()) return
+
+        val baseName = lastContent?.title ?: productName.text.toString()
+        Toast.makeText(this, "Menyimpan gambar...", Toast.LENGTH_SHORT).show()
+
+        executor.execute {
+            val outcome = PromoExporter.saveImages(this, images, baseName)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                Toast.makeText(
+                    this,
+                    outcome.message(),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun sharePromoImages() {
+        if (promoImages.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Buat konten dan gambar promosi terlebih dahulu.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val images = promoImages.toList()
+        val baseName = lastContent?.title ?: productName.text.toString()
+        val title = lastContent?.title ?: ""
+
+        executor.execute {
+            val uris = PromoExporter.createShareUris(this, images, baseName)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+
+                if (uris.isEmpty()) {
+                    Toast.makeText(
+                        this,
+                        "Gambar gagal disiapkan untuk dibagikan.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@post
+                }
+
+                if (!PromoExporter.launchShare(this, uris, title)) {
+                    Toast.makeText(
+                        this,
+                        "Tidak ada aplikasi yang bisa membagikan gambar.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun copyLastText(
+        label: String,
+        selector: (GeneratedContent) -> String
+    ) {
+        val content = lastContent
+        if (content == null) {
+            Toast.makeText(
+                this,
+                "Buat konten terlebih dahulu.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val value = selector(content)
+        val copied = PromoExporter.copyText(this, label, value)
+        Toast.makeText(
+            this,
+            if (copied) "$label disalin." else "$label tidak bisa disalin.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+
+        if (requestCode == REQUEST_WRITE_STORAGE) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                performSavePromoImages()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Izin penyimpanan ditolak. Gambar tidak bisa disimpan ke Galeri.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 

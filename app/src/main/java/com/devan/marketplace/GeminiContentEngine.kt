@@ -67,7 +67,7 @@ class GeminiContentEngine(
 
         val headlines = stringList(json, "promoHeadlines").take(4).toMutableList()
         while (headlines.size < 4) {
-            headlines.add("PROMO SPESIAL")
+            headlines.add("INFORMASI PRODUK")
         }
 
         return GeneratedContent(
@@ -113,7 +113,7 @@ class GeminiContentEngine(
         )
 
         val generationConfig = JSONObject()
-            .put("temperature", 0.9)
+            .put("temperature", 0.7)
             .put("topP", 0.95)
             .put("maxOutputTokens", 2048)
             .put("responseMimeType", "application/json")
@@ -169,8 +169,13 @@ class GeminiContentEngine(
             3. Kata kunci 8 sampai 12 frasa pendek tanpa tanda pagar.
             4. Hashtag 8 sampai 12, setiap item diawali tanda pagar, tanpa spasi.
             5. promoHeadlines berisi tepat 4 kalimat singkat maksimal 30 karakter.
-            6. Jangan mengarang klaim medis, sertifikasi, atau angka yang tidak diberikan.
-            7. Balas hanya JSON sesuai skema, tanpa penjelasan tambahan.
+            6. Gunakan hanya informasi yang diberikan pengguna. Jangan menambahkan
+               klaim garansi, keamanan, kesehatan, legalitas, kualitas, hasil,
+               sertifikasi, diskon, promo, stok, atau janji pengiriman.
+            7. Jangan mengarang angka, bahan, sertifikasi, atau manfaat apa pun.
+            8. Bila informasi tidak tersedia, jangan membuat klaim; cukup ajak
+               pembaca menghubungi penjual.
+            9. Balas hanya JSON sesuai skema, tanpa penjelasan tambahan.
         """.trimIndent()
     }
 
