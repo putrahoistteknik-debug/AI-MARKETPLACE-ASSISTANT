@@ -49,6 +49,10 @@ class MainActivity : Activity() {
     private var districts = listOf<Region>()
     private val favorites = mutableListOf<Favorite>()
     private var applyingFavorite = false
+    private var favoriteRequestId = 0
+    private var provinceRequestId = 0
+    private var regencyRequestId = 0
+    private var districtRequestId = 0
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -252,6 +256,8 @@ class MainActivity : Activity() {
                     if (applyingFavorite) return
 
                     if (position == 0) {
+                        ++regencyRequestId
+                        ++districtRequestId
                         regencies = emptyList()
                         districts = emptyList()
                         setRegionItems(
@@ -285,6 +291,7 @@ class MainActivity : Activity() {
                     if (applyingFavorite) return
 
                     if (position == 0) {
+                        ++districtRequestId
                         districts = emptyList()
                         setRegionItems(
                             districtSpinner,
@@ -388,9 +395,13 @@ class MainActivity : Activity() {
                     )
                 }
 
-                mainHandler.post { onSuccess(result) }
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    onSuccess(result)
+                }
             } catch (e: Exception) {
                 mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
                     onError(e.message ?: "Koneksi gagal")
                 }
             } finally {
@@ -400,11 +411,15 @@ class MainActivity : Activity() {
     }
 
     private fun loadProvinces() {
+        val requestId = ++provinceRequestId
+
         locationStatus.text = "Sedang memuat data provinsi..."
 
         fetchRegions(
             "provinces.json",
             { result ->
+                if (requestId != provinceRequestId) return@fetchRegions
+
                 provinces = result
                 setRegionItems(
                     provinceSpinner,
@@ -415,6 +430,8 @@ class MainActivity : Activity() {
                     "Data ${provinces.size} provinsi berhasil dimuat."
             },
             { error ->
+                if (requestId != provinceRequestId) return@fetchRegions
+
                 locationStatus.text =
                     "Gagal memuat provinsi: $error. Periksa internet."
                 setRegionItems(
@@ -426,12 +443,21 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun selectedProvinceId(): String? =
+        provinces.getOrNull(provinceSpinner.selectedItemPosition - 1)?.id
+
+    private fun selectedRegencyId(): String? =
+        regencies.getOrNull(regencySpinner.selectedItemPosition - 1)?.id
+
     private fun loadRegencies(
         provinceId: String,
         selectedId: String? = null,
         onError: ((String) -> Unit)? = null,
         onLoaded: (() -> Unit)? = null
     ) {
+        val requestId = ++regencyRequestId
+        ++districtRequestId
+
         regencies = emptyList()
         districts = emptyList()
 
@@ -451,6 +477,13 @@ class MainActivity : Activity() {
         fetchRegions(
             "regencies/$provinceId.json",
             { result ->
+                if (requestId != regencyRequestId) return@fetchRegions
+
+                if (selectedProvinceId() != provinceId) {
+                    onError?.invoke("Pilihan provinsi berubah")
+                    return@fetchRegions
+                }
+
                 regencies = result
                 setRegionItems(
                     regencySpinner,
@@ -478,6 +511,13 @@ class MainActivity : Activity() {
                 }
             },
             { error ->
+                if (requestId != regencyRequestId) return@fetchRegions
+
+                if (selectedProvinceId() != provinceId) {
+                    onError?.invoke("Pilihan provinsi berubah")
+                    return@fetchRegions
+                }
+
                 locationStatus.text =
                     "Gagal memuat kota/kabupaten: $error"
                 onError?.invoke(error)
@@ -491,6 +531,9 @@ class MainActivity : Activity() {
         onError: ((String) -> Unit)? = null,
         onLoaded: (() -> Unit)? = null
     ) {
+        val provinceId = selectedProvinceId()
+        val requestId = ++districtRequestId
+
         districts = emptyList()
         setRegionItems(
             districtSpinner,
@@ -502,6 +545,15 @@ class MainActivity : Activity() {
         fetchRegions(
             "districts/$regencyId.json",
             { result ->
+                if (requestId != districtRequestId) return@fetchRegions
+
+                if (selectedProvinceId() != provinceId ||
+                    selectedRegencyId() != regencyId
+                ) {
+                    onError?.invoke("Pilihan lokasi berubah")
+                    return@fetchRegions
+                }
+
                 districts = result
                 setRegionItems(
                     districtSpinner,
@@ -529,6 +581,15 @@ class MainActivity : Activity() {
                 }
             },
             { error ->
+                if (requestId != districtRequestId) return@fetchRegions
+
+                if (selectedProvinceId() != provinceId ||
+                    selectedRegencyId() != regencyId
+                ) {
+                    onError?.invoke("Pilihan lokasi berubah")
+                    return@fetchRegions
+                }
+
                 locationStatus.text = "Gagal memuat kecamatan: $error"
                 onError?.invoke(error)
             }
@@ -537,6 +598,7 @@ class MainActivity : Activity() {
 
     private fun updateLocationStatus() {
         if (!::locationStatus.isInitialized) return
+        if (isFinishing || isDestroyed) return
 
         val province = provinces.getOrNull(
             provinceSpinner.selectedItemPosition - 1
@@ -734,6 +796,7 @@ class MainActivity : Activity() {
             return
         }
 
+        val requestId = ++favoriteRequestId
         applyingFavorite = true
         provinceSpinner.setSelection(provinceIndex + 1)
 
@@ -741,19 +804,7 @@ class MainActivity : Activity() {
             favorite.provinceId,
             favorite.regencyId,
             onError = { error ->
-                applyingFavorite = false
-                updateLocationStatus()
-                Toast.makeText(
-                    this,
-                    "Gagal menerapkan lokasi favorit: $error",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        ) {
-            loadDistricts(
-                favorite.regencyId,
-                favorite.districtId.takeIf { it.isNotBlank() },
-                onError = { error ->
+                if (requestId == favoriteRequestId) {
                     applyingFavorite = false
                     updateLocationStatus()
                     Toast.makeText(
@@ -762,15 +813,49 @@ class MainActivity : Activity() {
                         Toast.LENGTH_SHORT
                     ).show()
                 }
+            }
+        ) {
+            if (requestId != favoriteRequestId) {
+                return@loadRegencies
+            }
+
+            loadDistricts(
+                favorite.regencyId,
+                favorite.districtId.takeIf { it.isNotBlank() },
+                onError = { error ->
+                    if (requestId == favoriteRequestId) {
+                        applyingFavorite = false
+                        updateLocationStatus()
+                        Toast.makeText(
+                            this,
+                            "Gagal menerapkan lokasi favorit: $error",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             ) {
-                applyingFavorite = false
-                areaInput.setText(favorite.area)
-                updateLocationStatus()
-                Toast.makeText(
-                    this,
-                    "Lokasi favorit berhasil dipilih.",
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (requestId == favoriteRequestId) {
+                    if (selectedProvinceId() == favorite.provinceId &&
+                        selectedRegencyId() == favorite.regencyId
+                    ) {
+                        applyingFavorite = false
+                        areaInput.setText(favorite.area)
+                        updateLocationStatus()
+                        Toast.makeText(
+                            this,
+                            "Lokasi favorit berhasil dipilih.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        applyingFavorite = false
+                        updateLocationStatus()
+                        Toast.makeText(
+                            this,
+                            "Gagal menerapkan lokasi favorit: pilihan lokasi berubah.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
         }
     }
