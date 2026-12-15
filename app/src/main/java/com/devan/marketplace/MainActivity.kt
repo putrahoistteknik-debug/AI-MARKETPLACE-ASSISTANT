@@ -11,6 +11,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.widget.*
 import org.json.JSONArray
@@ -45,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var locationStatus: TextView
     private lateinit var preferences: SharedPreferences
     private lateinit var photoPreview: ImageView
+    private lateinit var apiKeyInput: EditText
+    private lateinit var apiStatus: TextView
     private lateinit var generateButton: Button
     private lateinit var resultTitle: TextView
     private lateinit var resultMeta: TextView
@@ -73,6 +76,7 @@ class MainActivity : Activity() {
         private const val REQUEST_PHOTO = 1001
         private const val PREFS_NAME = "ai_marketplace_preferences"
         private const val FAVORITES_KEY = "favorite_locations"
+        private const val GEMINI_KEY = "gemini_api_key"
         private const val API_BASE =
             "https://www.emsifa.com/api-wilayah-indonesia/api"
     }
@@ -226,6 +230,27 @@ class MainActivity : Activity() {
         root.addView(photoStatus)
 
         heading("4. AI CONTENT GENERATOR")
+        root.addView(TextView(this).apply {
+            text = "Dapatkan API key gratis di aistudio.google.com/apikey, lalu " +
+                "tempel di bawah. Tanpa key, engine lokal tetap dipakai."
+            textSize = 13f
+            setPadding(0, 0, 0, 8)
+        })
+
+        apiKeyInput = field("API key Gemini (opsional)")
+        apiKeyInput.inputType =
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        apiKeyInput.setText(preferences.getString(GEMINI_KEY, ""))
+
+        addButton("SIMPAN API KEY") { saveApiKey() }
+
+        apiStatus = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 8, 0, 8)
+        }
+        root.addView(apiStatus)
+        updateApiStatus()
+
         generateButton = Button(this).apply {
             text = "GENERATE KONTEN AI"
             setOnClickListener { generateContent() }
@@ -233,8 +258,8 @@ class MainActivity : Activity() {
         root.addView(generateButton)
 
         root.addView(TextView(this).apply {
-            text = "Content engine lokal aktif: judul SEO, deskripsi, kata kunci, " +
-                "hashtag, dan 4 kartu promo dibuat otomatis dari data produk."
+            text = "Gemini membuat judul, deskripsi, kata kunci, dan hashtag. " +
+                "4 kartu promo digambar lokal dari data produk."
             textSize = 13f
             setPadding(0, 12, 0, 12)
         })
@@ -409,13 +434,32 @@ class MainActivity : Activity() {
             category = category.selectedItem?.toString() ?: "Lainnya",
             location = locationLabel()
         )
+        val apiKey = preferences.getString(GEMINI_KEY, "").orEmpty().trim()
 
         generateButton.isEnabled = false
-        resultMeta.text = "Membuat konten dan gambar promosi..."
+        resultMeta.text = if (apiKey.isEmpty()) {
+            "Membuat konten dengan engine lokal..."
+        } else {
+            "Menghubungi Gemini API..."
+        }
 
         val photo = productPhoto
         executor.execute {
-            val content = ContentGenerator.generate(input)
+            val localContent = ContentGenerator.generate(input)
+            var content = localContent
+            var note = "Konten dibuat dengan engine lokal (tanpa API key)."
+
+            if (apiKey.isNotEmpty()) {
+                content = try {
+                    val generated = GeminiContentEngine(apiKey).generate(input)
+                    note = "Konten dibuat dengan Gemini API."
+                    generated
+                } catch (error: Exception) {
+                    note = "Gemini gagal: ${shortError(error)}. Memakai engine lokal."
+                    localContent
+                }
+            }
+
             val priceLine = ContentGenerator.formatPrice(input.price) ?: ""
             val source = photo?.let { decodeBitmap(it, 640) }
             val images = PromoImageFactory.createSet(
@@ -429,14 +473,51 @@ class MainActivity : Activity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 generateButton.isEnabled = true
-                renderContent(content, images)
+                renderContent(content, images, note)
             }
         }
     }
 
-    private fun renderContent(content: GeneratedContent, images: List<Bitmap>) {
+    private fun shortError(error: Exception): String {
+        val message = error.message ?: error.javaClass.simpleName
+        return if (message.length <= 120) message else message.take(117) + "\u2026"
+    }
+
+    private fun saveApiKey() {
+        val key = apiKeyInput.text.toString().trim()
+        preferences.edit().putString(GEMINI_KEY, key).apply()
+        updateApiStatus()
+
+        Toast.makeText(
+            this,
+            if (key.isEmpty()) "API key dihapus." else "API key disimpan.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun updateApiStatus() {
+        if (!::apiStatus.isInitialized) return
+
+        val key = preferences.getString(GEMINI_KEY, "").orEmpty().trim()
+        apiStatus.text = if (key.isEmpty()) {
+            "Belum ada API key. Engine lokal dipakai sebagai cadangan."
+        } else {
+            "API key tersimpan (${maskedKey(key)}). Gemini dipakai saat generate."
+        }
+    }
+
+    private fun maskedKey(key: String): String {
+        if (key.length <= 8) return "\u2022\u2022\u2022\u2022"
+        return key.take(4) + "\u2022\u2022\u2022\u2022" + key.takeLast(4)
+    }
+
+    private fun renderContent(
+        content: GeneratedContent,
+        images: List<Bitmap>,
+        note: String
+    ) {
         resultTitle.text = content.title
-        resultMeta.text = "Deskripsi produk"
+        resultMeta.text = note
         resultDescription.text = content.description
         resultKeywords.text = "Kata kunci: " + content.keywords.joinToString(", ")
         resultHashtags.text = "Hashtag: " + content.hashtags.joinToString(" ")

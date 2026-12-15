@@ -11,7 +11,9 @@ data produk dan target lokasi.
   memakai API [emsifa/api-wilayah-indonesia](https://www.emsifa.com/api-wilayah-indonesia/)
 - Lokasi favorit: simpan, terapkan ulang, dan hapus (tersimpan di SharedPreferences)
 - Pemilihan foto produk dengan pratinjau
-- Generate konten: judul SEO, deskripsi, kata kunci, hashtag
+- Generate konten via **Gemini API** (tier gratis Google AI Studio): judul SEO,
+  deskripsi, kata kunci, hashtag. Otomatis kembali ke engine lokal bila API key
+  belum diisi atau permintaan gagal
 - Generate 4 kartu gambar promo (gradien + foto produk) siap dipakai untuk unggahan
 - Pilihan lokasi dan data form tetap tersimpan saat layar diputar
 
@@ -20,12 +22,26 @@ data produk dan target lokasi.
 | Berkas | Peran |
 |---|---|
 | `MainActivity.kt` | Semua UI (programatik) dan alur data |
-| `ContentGenerator.kt` | Content engine murni Kotlin, tanpa dependensi Android (mudah diuji) |
+| `ContentGenerator.kt` | Content engine lokal, murni Kotlin tanpa dependensi Android |
+| `GeminiContentEngine.kt` | Klien REST Gemini (`generateContent`) dengan `responseSchema` JSON |
 | `PromoImageFactory.kt` | Menggambar kartu promo ke `Bitmap` dengan Canvas |
 
-`ContentGenerator` bersifat deterministik dan luring (tidak butuh API key). Pola
-`generate(ProductInput): GeneratedContent` sengaja dipisah supaya bisa diganti
-dengan panggilan LLM di kemudian hari tanpa mengubah UI.
+Alur generate: bila API key tersimpan, `GeminiContentEngine` dipanggil. Jika gagal
+(key salah, kuota habis, jaringan putus), aplikasi memakai `ContentGenerator`
+dan memberi tahu penyebabnya di bagian hasil.
+
+## API Key Gemini
+
+1. Buka <https://aistudio.google.com/apikey> dan buat API key (tier gratis).
+2. Tempel di kolom **API key Gemini** pada aplikasi, lalu tekan **SIMPAN API KEY**.
+3. Tekan **GENERATE KONTEN AI**. Status pemakaian Gemini/engine lokal muncul di
+   bagian "Hasil Generasi".
+
+Model yang dicoba berurutan: `gemini-2.5-flash`, lalu `gemini-2.0-flash`.
+
+Catatan keamanan: API key disimpan di SharedPreferences biasa (bukan terenkripsi)
+karena aplikasi ini belum memakai AndroidX Security. Untuk distribusi publik,
+pindahkan key ke backend agar tidak bisa diambil dari APK.
 
 ## Build
 
@@ -51,6 +67,7 @@ pada setiap push ke `main`, dan mengunggah artifact bernama
 
 ## Batasan saat ini
 
-- Content engine masih berbasis aturan/template, bukan LLM.
+- Kualitas konten bergantung pada kuota dan model Gemini yang tersedia untuk key Anda.
 - Gambar promo digambar lokal (bukan AI image generator).
 - Hasil generate belum bisa dibagikan langsung ke aplikasi lain.
+- API key disimpan tanpa enkripsi di perangkat.
