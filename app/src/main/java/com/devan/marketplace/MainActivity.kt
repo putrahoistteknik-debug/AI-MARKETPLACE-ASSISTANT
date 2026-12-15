@@ -6,6 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.Editable
@@ -42,19 +44,29 @@ class MainActivity : Activity() {
     private lateinit var favoriteSpinner: Spinner
     private lateinit var locationStatus: TextView
     private lateinit var preferences: SharedPreferences
+    private lateinit var photoPreview: ImageView
+    private lateinit var generateButton: Button
+    private lateinit var resultTitle: TextView
+    private lateinit var resultMeta: TextView
+    private lateinit var resultDescription: TextView
+    private lateinit var resultKeywords: TextView
+    private lateinit var resultHashtags: TextView
+    private lateinit var promoRow: LinearLayout
 
     private var productPhoto: Uri? = null
     private var provinces = listOf<Region>()
     private var regencies = listOf<Region>()
     private var districts = listOf<Region>()
     private val favorites = mutableListOf<Favorite>()
+    private val promoImages = mutableListOf<Bitmap>()
+    private var pendingLocation: Favorite? = null
     private var applyingFavorite = false
-    private var favoriteRequestId = 0
-    private var provinceRequestId = 0
-    private var regencyRequestId = 0
-    private var districtRequestId = 0
+    @Volatile private var favoriteRequestId = 0
+    @Volatile private var provinceRequestId = 0
+    @Volatile private var regencyRequestId = 0
+    @Volatile private var districtRequestId = 0
 
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     companion object {
@@ -196,6 +208,17 @@ class MainActivity : Activity() {
             startActivityForResult(intent, REQUEST_PHOTO)
         }
 
+        photoPreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = ImageView.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(180)
+            )
+            setPadding(0, dp(10), 0, 0)
+        }
+        root.addView(photoPreview)
+
         photoStatus = TextView(this).apply {
             text = "Belum ada foto produk"
             textSize = 13f
@@ -203,26 +226,237 @@ class MainActivity : Activity() {
         root.addView(photoStatus)
 
         heading("4. AI CONTENT GENERATOR")
-        root.addView(Button(this).apply {
+        generateButton = Button(this).apply {
             text = "GENERATE KONTEN AI"
-            isEnabled = false
-        })
+            setOnClickListener { generateContent() }
+        }
+        root.addView(generateButton)
 
         root.addView(TextView(this).apply {
-            text = "AI Engine dan Image Generator belum diintegrasikan."
+            text = "Content engine lokal aktif: judul SEO, deskripsi, kata kunci, " +
+                "hashtag, dan 4 kartu promo dibuat otomatis dari data produk."
             textSize = 13f
             setPadding(0, 12, 0, 12)
         })
 
         heading("5. HASIL GENERASI")
-        root.addView(TextView(this).apply {
-            text = "Judul SEO\nDeskripsi produk\nKata kunci\nHashtag\n4 gambar promosi"
+        resultTitle = TextView(this).apply {
+            text = "Judul SEO akan tampil di sini."
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+        }
+        root.addView(resultTitle)
+
+        resultMeta = TextView(this).apply {
+            text = "Isi data produk lalu tekan GENERATE KONTEN AI."
+            textSize = 13f
+            setPadding(0, 8, 0, 8)
+        }
+        root.addView(resultMeta)
+
+        resultDescription = TextView(this).apply {
             textSize = 14f
+            setTextIsSelectable(true)
+        }
+        root.addView(resultDescription)
+
+        resultKeywords = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 10, 0, 4)
+        }
+        root.addView(resultKeywords)
+
+        resultHashtags = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 4, 0, 10)
+        }
+        root.addView(resultHashtags)
+
+        root.addView(TextView(this).apply {
+            text = "4 gambar promosi"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 6, 0, 6)
         })
 
+        promoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val promoScroll = HorizontalScrollView(this)
+        promoScroll.addView(promoRow)
+        root.addView(promoScroll)
+
         setupLocationListeners()
+        restoreState(savedInstanceState)
         setContentView(scroll)
         loadProvinces()
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    private fun restoreState(state: Bundle?) {
+        if (state == null) return
+
+        productName.setText(state.getString("productName", ""))
+        productPrice.setText(state.getString("productPrice", ""))
+        category.setSelection(state.getInt("categoryIndex", 0))
+        areaInput.setText(state.getString("area", ""))
+
+        val photo = state.getString("photoUri")
+        if (!photo.isNullOrBlank()) {
+            showPhoto(Uri.parse(photo))
+        }
+
+        val provinceId = state.getString("locationProvinceId")
+        val regencyId = state.getString("locationRegencyId")
+        if (!provinceId.isNullOrBlank() && !regencyId.isNullOrBlank()) {
+            pendingLocation = Favorite(
+                provinceId,
+                "",
+                regencyId,
+                "",
+                state.getString("locationDistrictId") ?: "",
+                "",
+                state.getString("area", "") ?: ""
+            )
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+
+        if (!::productName.isInitialized) return
+
+        outState.putString("productName", productName.text.toString())
+        outState.putString("productPrice", productPrice.text.toString())
+        outState.putInt("categoryIndex", category.selectedItemPosition)
+        outState.putString("area", areaInput.text.toString())
+        productPhoto?.let { outState.putString("photoUri", it.toString()) }
+
+        val favorite = currentFavorite()
+        if (favorite != null) {
+            outState.putString("locationProvinceId", favorite.provinceId)
+            outState.putString("locationRegencyId", favorite.regencyId)
+            outState.putString("locationDistrictId", favorite.districtId)
+        }
+    }
+
+    private fun showPhoto(uri: Uri) {
+        productPhoto = uri
+        val bitmap = decodeBitmap(uri, 512)
+
+        if (bitmap == null) {
+            photoPreview.setImageDrawable(null)
+            photoPreview.visibility = ImageView.GONE
+            photoStatus.text = "Foto tidak bisa dibaca"
+            return
+        }
+
+        photoPreview.setImageBitmap(bitmap)
+        photoPreview.visibility = ImageView.VISIBLE
+        photoStatus.text = "Foto produk berhasil dipilih"
+    }
+
+    private fun decodeBitmap(uri: Uri, maxSize: Int): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+
+            var sample = 1
+            while (bounds.outWidth > 0 && bounds.outHeight > 0 &&
+                (bounds.outWidth / sample > maxSize || bounds.outHeight / sample > maxSize)
+            ) {
+                sample *= 2
+            }
+
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, options)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun locationLabel(): String {
+        val province = provinces.getOrNull(provinceSpinner.selectedItemPosition - 1)
+        val regency = regencies.getOrNull(regencySpinner.selectedItemPosition - 1)
+        val district = districts.getOrNull(districtSpinner.selectedItemPosition - 1)
+
+        val parts = mutableListOf<String>()
+        val area = areaInput.text.toString().trim()
+        if (area.isNotEmpty()) parts.add(area)
+        if (district != null) parts.add(district.name)
+        if (regency != null) parts.add(regency.name)
+        if (province != null) parts.add(province.name)
+
+        return if (parts.isEmpty()) "Seluruh Indonesia" else parts.joinToString(", ")
+    }
+
+    private fun generateContent() {
+        val name = productName.text.toString().trim()
+        if (name.isEmpty()) {
+            Toast.makeText(this, "Isi nama produk dahulu.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val input = ProductInput(
+            name = name,
+            price = productPrice.text.toString().trim(),
+            category = category.selectedItem?.toString() ?: "Lainnya",
+            location = locationLabel()
+        )
+
+        generateButton.isEnabled = false
+        resultMeta.text = "Membuat konten dan gambar promosi..."
+
+        val photo = productPhoto
+        executor.execute {
+            val content = ContentGenerator.generate(input)
+            val priceLine = ContentGenerator.formatPrice(input.price) ?: ""
+            val source = photo?.let { decodeBitmap(it, 640) }
+            val images = PromoImageFactory.createSet(
+                headlines = content.promoHeadlines,
+                productName = input.name,
+                priceLine = priceLine,
+                locationLine = input.location,
+                photo = source
+            )
+
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                generateButton.isEnabled = true
+                renderContent(content, images)
+            }
+        }
+    }
+
+    private fun renderContent(content: GeneratedContent, images: List<Bitmap>) {
+        resultTitle.text = content.title
+        resultMeta.text = "Deskripsi produk"
+        resultDescription.text = content.description
+        resultKeywords.text = "Kata kunci: " + content.keywords.joinToString(", ")
+        resultHashtags.text = "Hashtag: " + content.hashtags.joinToString(" ")
+
+        promoImages.clear()
+        promoRow.removeAllViews()
+
+        images.forEachIndexed { index, bitmap ->
+            promoImages.add(bitmap)
+            promoRow.addView(ImageView(this).apply {
+                setImageBitmap(bitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "Gambar promosi ${index + 1}"
+                layoutParams = LinearLayout.LayoutParams(dp(150), dp(150)).apply {
+                    setMargins(0, 0, dp(10), 0)
+                }
+            })
+        }
+
+        Toast.makeText(this, "Konten berhasil dibuat.", Toast.LENGTH_SHORT).show()
     }
 
     private fun setRegionItems(
@@ -361,10 +595,13 @@ class MainActivity : Activity() {
 
     private fun fetchRegions(
         endpoint: String,
+        isStale: () -> Boolean,
         onSuccess: (List<Region>) -> Unit,
         onError: (String) -> Unit
     ) {
         executor.execute {
+            if (isStale()) return@execute
+
             var connection: HttpURLConnection? = null
 
             try {
@@ -397,11 +634,13 @@ class MainActivity : Activity() {
 
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
+                    if (isStale()) return@post
                     onSuccess(result)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
+                    if (isStale()) return@post
                     onError(e.message ?: "Koneksi gagal")
                 }
             } finally {
@@ -417,6 +656,7 @@ class MainActivity : Activity() {
 
         fetchRegions(
             "provinces.json",
+            { requestId != provinceRequestId },
             { result ->
                 if (requestId != provinceRequestId) return@fetchRegions
 
@@ -428,6 +668,11 @@ class MainActivity : Activity() {
                 )
                 locationStatus.text =
                     "Data ${provinces.size} provinsi berhasil dimuat."
+
+                pendingLocation?.let { favorite ->
+                    pendingLocation = null
+                    applyFavorite(favorite, silent = true)
+                }
             },
             { error ->
                 if (requestId != provinceRequestId) return@fetchRegions
@@ -476,6 +721,7 @@ class MainActivity : Activity() {
 
         fetchRegions(
             "regencies/$provinceId.json",
+            { requestId != regencyRequestId },
             { result ->
                 if (requestId != regencyRequestId) return@fetchRegions
 
@@ -544,6 +790,7 @@ class MainActivity : Activity() {
 
         fetchRegions(
             "districts/$regencyId.json",
+            { requestId != districtRequestId },
             { result ->
                 if (requestId != districtRequestId) return@fetchRegions
 
@@ -782,17 +1029,20 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applyFavorite(favorite: Favorite) {
+    private fun applyFavorite(favorite: Favorite, silent: Boolean = false) {
         val provinceIndex = provinces.indexOfFirst {
             it.id == favorite.provinceId
         }
 
         if (provinceIndex < 0) {
-            Toast.makeText(
-                this,
-                "Data provinsi belum tersedia.",
-                Toast.LENGTH_SHORT
-            ).show()
+            resetFavoriteSelection()
+            if (!silent) {
+                Toast.makeText(
+                    this,
+                    "Data provinsi belum tersedia.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             return
         }
 
@@ -805,13 +1055,10 @@ class MainActivity : Activity() {
             favorite.regencyId,
             onError = { error ->
                 if (requestId == favoriteRequestId) {
-                    applyingFavorite = false
-                    updateLocationStatus()
-                    Toast.makeText(
-                        this,
+                    finishFavoriteApplication(
                         "Gagal menerapkan lokasi favorit: $error",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                        silent
+                    )
                 }
             }
         ) {
@@ -824,13 +1071,10 @@ class MainActivity : Activity() {
                 favorite.districtId.takeIf { it.isNotBlank() },
                 onError = { error ->
                     if (requestId == favoriteRequestId) {
-                        applyingFavorite = false
-                        updateLocationStatus()
-                        Toast.makeText(
-                            this,
+                        finishFavoriteApplication(
                             "Gagal menerapkan lokasi favorit: $error",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                            silent
+                        )
                     }
                 }
             ) {
@@ -838,25 +1082,35 @@ class MainActivity : Activity() {
                     if (selectedProvinceId() == favorite.provinceId &&
                         selectedRegencyId() == favorite.regencyId
                     ) {
-                        applyingFavorite = false
                         areaInput.setText(favorite.area)
-                        updateLocationStatus()
-                        Toast.makeText(
-                            this,
+                        finishFavoriteApplication(
                             "Lokasi favorit berhasil dipilih.",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                            silent
+                        )
                     } else {
-                        applyingFavorite = false
-                        updateLocationStatus()
-                        Toast.makeText(
-                            this,
+                        finishFavoriteApplication(
                             "Gagal menerapkan lokasi favorit: pilihan lokasi berubah.",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                            silent
+                        )
                     }
                 }
             }
+        }
+    }
+
+    private fun finishFavoriteApplication(message: String, silent: Boolean) {
+        applyingFavorite = false
+        updateLocationStatus()
+        resetFavoriteSelection()
+
+        if (!silent) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun resetFavoriteSelection() {
+        if (::favoriteSpinner.isInitialized) {
+            favoriteSpinner.setSelection(0)
         }
     }
 
@@ -869,13 +1123,15 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
 
         if (requestCode == REQUEST_PHOTO && resultCode == RESULT_OK) {
-            productPhoto = data?.data
-            photoStatus.text =
-                if (productPhoto != null) {
-                    "Foto produk berhasil dipilih"
-                } else {
-                    "Foto tidak tersedia"
-                }
+            val uri = data?.data
+            if (uri == null) {
+                productPhoto = null
+                photoPreview.setImageDrawable(null)
+                photoPreview.visibility = ImageView.GONE
+                photoStatus.text = "Foto tidak tersedia"
+            } else {
+                showPhoto(uri)
+            }
         }
     }
 
